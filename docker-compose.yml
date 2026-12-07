@@ -1,0 +1,136 @@
+# Ambiente local do desafio. Suba tudo com:  docker compose up --build -d
+name: fluxo-de-caixa
+
+x-jwt: &jwt
+  JWT_SECRET: segredo-local-de-desenvolvimento-com-mais-de-32-caracteres
+  JWT_ISSUER: idp-dev
+
+services:
+  # ---------------- Dados e mensageria ----------------
+  postgres-lancamentos:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: lancamentos
+      POSTGRES_PASSWORD: lancamentos
+      POSTGRES_DB: lancamentos
+    volumes:
+      - pg-lancamentos:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lancamentos -d lancamentos"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  postgres-consolidado:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: consolidado
+      POSTGRES_PASSWORD: consolidado
+      POSTGRES_DB: consolidado
+    volumes:
+      - pg-consolidado:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U consolidado -d consolidado"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    ports:
+      - "15672:15672"   # painel do RabbitMQ: usuário guest, senha guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  # ---------------- Serviços da solução ----------------
+  lancamentos:
+    build: ./lancamentos
+    environment:
+      <<: *jwt
+      DATABASE_URL: postgresql://lancamentos:lancamentos@postgres-lancamentos:5432/lancamentos
+    depends_on:
+      postgres-lancamentos:
+        condition: service_healthy
+    restart: unless-stopped
+
+  publicador:
+    build: ./lancamentos
+    command: ["python", "-m", "svc_lancamentos.publicador"]
+    environment:
+      <<: *jwt
+      DATABASE_URL: postgresql://lancamentos:lancamentos@postgres-lancamentos:5432/lancamentos
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/%2F
+    depends_on:
+      postgres-lancamentos:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      lancamentos:
+        condition: service_started
+    restart: unless-stopped
+
+  consolidado:
+    build: ./consolidado
+    environment:
+      <<: *jwt
+      DATABASE_URL: postgresql://consolidado:consolidado@postgres-consolidado:5432/consolidado
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/%2F
+    depends_on:
+      postgres-consolidado:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ---------------- Borda ----------------
+  idp-dev:
+    build: ./idp-dev
+    environment:
+      <<: *jwt
+    restart: unless-stopped
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8080:8080"     # única porta de entrada da solução
+    depends_on:
+      - lancamentos
+      - consolidado
+      - idp-dev
+    restart: unless-stopped
+
+  # ---------------- Opcionais (só sobem quando pedidos) ----------------
+  demo:
+    build: ./demo
+    profiles: ["demo"]
+    environment:
+      GATEWAY_URL: http://gateway:8080
+    depends_on:
+      - gateway
+
+  testes:
+    build:
+      context: .
+      dockerfile: testes/Dockerfile
+    profiles: ["testes"]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: ["observabilidade"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - lancamentos
+      - consolidado
+
+volumes:
+  pg-lancamentos:
+  pg-consolidado:
